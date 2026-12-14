@@ -1,4 +1,5 @@
 source("R/config/packages.R")
+load_pipeline_packages()
 
 source("R/9999_functions.R")
 for (function_file in sort(list.files("R/functions", pattern = "\\.R$", full.names = TRUE))) {

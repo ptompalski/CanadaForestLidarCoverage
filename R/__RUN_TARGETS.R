@@ -11,7 +11,7 @@ if (!requireNamespace("targets", quietly = TRUE)) {
 }
 
 # Use one worker by default because the spatial stages can be memory intensive.
-workers_n <- suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "1")))
+workers_n <- 8 #suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "1")))
 if (is.na(workers_n) || workers_n < 1L) {
   workers_n <- 1L
 }

@@ -1,6 +1,8 @@
 # purpose of this script is to calculate summary statistics needed for the
 # "Acquisitions over time" figure on the first page:
 
+source("R/forest_mask_counts.R", local = TRUE)
+
 coverage_managed_unmanaged_file <- Sys.getenv(
   "COVERAGE_MANAGED_UNMANAGED_FILE",
   unset = "layers/coverageManagedUnmanaged.rds"
@@ -95,15 +97,7 @@ ALS_area_cumulative_by_year_class <- map_dfr(years, function(y) {
   # convert to SpatVector for terra::extract
   D_spat <- terra::vect(D_current)
 
-  # extract summed area (km²) per class; bind=TRUE keeps Province attribute
-  ex <- terra::extract(
-    manage_unmanaged_v2,
-    D_spat,
-    fun = table,
-    na.rm = TRUE,
-    bind = TRUE
-  )
-
+  ex <- forest_mask_counts(manage_unmanaged_v2, D_spat)
   ex$Province <- D_current$Province
 
   # tidy to long format: Province × year × class → area_km2

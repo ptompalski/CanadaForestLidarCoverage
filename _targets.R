@@ -3,7 +3,15 @@
 # Run with source("R/__RUN_TARGETS.R") or targets::tar_make().
 # Dated releases are published only when coverage products change.
 
+target_workers <- suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "1")))
+if (is.na(target_workers) || target_workers < 1L) {
+  target_workers <- 1L
+}
+
+source("R/config/packages.R", local = TRUE)
+
 suppressPackageStartupMessages({
+  check_pipeline_dependencies(target_workers)
   library(targets)
   old_skip_project_theme <- Sys.getenv("SKIP_PROJECT_THEME", unset = NA_character_)
   Sys.setenv(SKIP_PROJECT_THEME = "true")
@@ -17,22 +25,8 @@ suppressPackageStartupMessages({
 
 source("R/coverage_release.R", local = TRUE)
 
-target_workers <- suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "2")))
-if (is.na(target_workers) || target_workers < 1) {
-  target_workers <- 1L
-}
-
 target_controller <- NULL
 if (target_workers > 1L) {
-  if (!requireNamespace("crew", quietly = TRUE)) {
-    stop(
-      "Parallel targets execution requires the 'crew' package. ",
-      "Install it with install.packages('crew'), or set TARGETS_WORKERS=1 ",
-      "to run sequentially.",
-      call. = FALSE
-    )
-  }
-
   target_controller <- crew::crew_controller_local(
     workers = target_workers,
     seconds_idle = 300
@@ -563,7 +557,8 @@ list(
   ),
   tar_target(
     source_stats_managed_unmanaged_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_coverageManagedUnmanaged.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_coverageManagedUnmanaged.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
@@ -573,17 +568,19 @@ list(
   ),
   tar_target(
     source_stats_table_over_time_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_theTable_v2.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_theTable_v2.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
     source_stats_multitemporal_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3003_coverageMultiTemporal.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3003_coverageMultiTemporal.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
     source_stats_acquisition_area_files,
-    c(source_core_files, "R/3004_acquisition_area_over_time.R"),
+    c(source_core_files, "R/3004_acquisition_area_over_time.R", "R/forest_mask_counts.R"),
     format = "file"
   ),
 

@@ -30,7 +30,8 @@ sourcing the BC script directly still uses the newest local shapefile by default
 Useful commands:
 
 ```r
-install.packages("targets")
+source("R/config/packages.R")
+pipeline_package_issues() # empty when all required R packages can load
 
 targets::tar_manifest()
 targets::tar_make()
@@ -42,6 +43,12 @@ targets::tar_outdated()
 You can also run `source("R/__RUN_TARGETS.R")`. Set `TARGETS_WORKERS` before
 sourcing it to override its single-worker default. `COVERAGE_VERSION` can still
 be used when sourcing a processing script directly, but is not a pipeline input.
+
+The pipeline checks the packages listed in `R/config/packages.R` and the Quarto
+CLI before starting any targets. `crew` is required only with multiple workers.
+After a failure, keep `_targets/` and rerun: completed targets are reused if
+their tracked code and inputs are unchanged. Edits to shared setup files such as
+`R/config/packages.R` invalidate the stages that track them.
 
 `targets` tracks scripts, inputs, and outputs. A source change may require
 reprocessing to discover whether coverage changed. Rewriting an otherwise

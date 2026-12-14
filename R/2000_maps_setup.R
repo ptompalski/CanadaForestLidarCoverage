@@ -1,7 +1,4 @@
 source("R/0000_setup.R")
-library(magick)
-library(ggfx)
-library(fs)
 
 ### setup ####
 
@@ -216,7 +213,7 @@ JURISDICTIONS <- geom_sf(
 
 # jurisdiction labels
 LABELS <-
-  with_outer_glow(
+  ggfx::with_outer_glow(
     geom_sf_text(data = provinces_labels, aes(label = PROV), family = thefont), #fontface="italic" ),
     expand = 2,
     colour = "white",

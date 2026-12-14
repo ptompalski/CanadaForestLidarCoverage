@@ -105,7 +105,6 @@ ALS_AB <-
 
 
 #remove holes
-library(nngeo)
 ALS_AB <- nngeo::st_remove_holes(ALS_AB)
 
 
