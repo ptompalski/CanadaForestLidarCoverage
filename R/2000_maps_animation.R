@@ -12,6 +12,8 @@ f2 <- Sys.getenv(
 Q <- st_read(f2)
 
 Q$YEAR <- as.numeric(Q$YEAR)
+# Draw newer acquisitions last so they cover older polygons where they overlap.
+Q <- arrange(Q, YEAR)
 all_years <- sort(unique(Q$YEAR))
 
 # PPM_class as factor and sorted
