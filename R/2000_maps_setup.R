@@ -1,7 +1,4 @@
 source("R/0000_setup.R")
-library(magick)
-library(ggfx)
-library(fs)
 
 ### setup ####
 
@@ -63,16 +60,17 @@ r <- rast("layers/manage_unmanaged_v2_aggreg.tif")
 r <- terra::as.factor(r)
 
 
-overlap_output_file <- Sys.getenv(
-  "OVERLAP_OUTPUT_FILE",
-  unset = latest_file_by_pattern(
-    file.path(PATH, "overlap/ALS_coverage_overlap_*.gpkg"),
-    stamp_regex = "ALS_coverage_overlap_(\\d{8})\\.gpkg",
-    label = "overlap ALS coverage GPKG"
-  )
-)
+overlap_output_file <- Sys.getenv("OVERLAP_OUTPUT_FILE")
 
 load_overlap_data <- function(path = overlap_output_file) {
+  if (!nzchar(path)) {
+    path <- latest_file_by_pattern(
+      file.path(PATH, "overlap/ALS_coverage_overlap_*.gpkg"),
+      stamp_regex = "ALS_coverage_overlap_(\\d{8})\\.gpkg",
+      label = "overlap ALS coverage GPKG"
+    )
+  }
+
   if (!file.exists(path)) {
     stop("Overlap coverage file does not exist: ", path, call. = FALSE)
   }
@@ -215,7 +213,7 @@ JURISDICTIONS <- geom_sf(
 
 # jurisdiction labels
 LABELS <-
-  with_outer_glow(
+  ggfx::with_outer_glow(
     geom_sf_text(data = provinces_labels, aes(label = PROV), family = thefont), #fontface="italic" ),
     expand = 2,
     colour = "white",

@@ -1,10 +1,17 @@
 # targets pipeline for the full Canada forest lidar coverage update.
 #
 # Run with source("R/__RUN_TARGETS.R") or targets::tar_make().
-# Set COVERAGE_VERSION first when producing a new dated release, e.g.
-# Sys.setenv(COVERAGE_VERSION = "20260421").
+# Dated releases are published only when coverage products change.
+
+target_workers <- suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "1")))
+if (is.na(target_workers) || target_workers < 1L) {
+  target_workers <- 1L
+}
+
+source("R/config/packages.R", local = TRUE)
 
 suppressPackageStartupMessages({
+  check_pipeline_dependencies(target_workers)
   library(targets)
   old_skip_project_theme <- Sys.getenv("SKIP_PROJECT_THEME", unset = NA_character_)
   Sys.setenv(SKIP_PROJECT_THEME = "true")
@@ -16,22 +23,11 @@ suppressPackageStartupMessages({
   }
 })
 
-target_workers <- suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "2")))
-if (is.na(target_workers) || target_workers < 1) {
-  target_workers <- 1L
-}
+source("R/coverage_release.R", local = TRUE)
+source("R/quebec_lidar.R", local = TRUE)
 
 target_controller <- NULL
 if (target_workers > 1L) {
-  if (!requireNamespace("crew", quietly = TRUE)) {
-    stop(
-      "Parallel targets execution requires the 'crew' package. ",
-      "Install it with install.packages('crew'), or set TARGETS_WORKERS=1 ",
-      "to run sequentially.",
-      call. = FALSE
-    )
-  }
-
   target_controller <- crew::crew_controller_local(
     workers = target_workers,
     seconds_idle = 300
@@ -44,10 +40,6 @@ tar_option_set(
   packages = character(),
   controller = target_controller
 )
-
-# Explicit dated version used in output filenames. Keeping this parameter stable
-# is what lets targets skip completed stages on later runs.
-target_version <- Sys.getenv("COVERAGE_VERSION", unset = "20260421")
 
 # Existing project scripts are still the unit of work. The targets below group
 # them into stages so we can refactor individual scripts into functions later.
@@ -78,6 +70,12 @@ plot_source_files <- c(
   core_source_files,
   "R/config/theme.R"
 )
+
+# BC publishes dated status shapefiles inside a ZIP with a stable URL.
+bc_status_url <- "https://nrs.objectstore.gov.bc.ca/sihgte/FAIB_ProvLidarForestProduct_Distribution/Provincial_ALS_Status.zip"
+bc_status_dir <- "layers/source_layers/BC"
+bc_status_archive <- file.path(bc_status_dir, "Provincial_ALS_Status.zip")
+bc_status_metadata_file <- file.path(bc_status_dir, "Provincial_ALS_Status_headers.json")
 
 # GeoNB publishes the New Brunswick lidar index as a ZIP download. The HEAD
 # request is cheap and lets us detect remote changes without downloading the ZIP.
@@ -112,6 +110,13 @@ on_tile_index_file <- file.path(
   on_tile_index_dir,
   "FRI_Leaf_On_Tile_Index_GeoPackage.gpkg"
 )
+
+qc_lidar_index_resource_url <- "https://www.donneesquebec.ca/recherche/api/3/action/resource_show?id=f979dbc2-85fa-40ff-a8ea-706731078589"
+qc_lidar_index_dir <- "layers/source_layers/QC"
+qc_lidar_index_archive <- file.path(qc_lidar_index_dir, "Index_lidar_GPKG.zip")
+qc_lidar_index_metadata_file <- file.path(qc_lidar_index_dir, "Index_lidar_remote.json")
+qc_lidar_index_file <- file.path(qc_lidar_index_dir, "Index_lidar_current.gpkg")
+qc_lidar_legacy_path <- file.path(qc_lidar_index_dir, "INDEX_LiDAR.gpkg")
 
 ab_frip_source_file_base <- file.path(
   "layers/source_layers/AB/shapfiles/FRIP",
@@ -168,6 +173,67 @@ arcgis_item_metadata <- function(url) {
     modified = unname(item$modified),
     type = unname(item$type)
   )
+}
+
+qc_lidar_index_metadata <- function(resource_url) {
+  response <- curl::curl_fetch_memory(resource_url)
+  if (response$status_code != 200L) {
+    stop("Quebec LiDAR catalogue check failed (HTTP ", response$status_code, ").", call. = FALSE)
+  }
+  item <- jsonlite::fromJSON(rawToChar(response$content))
+  resource <- item$result
+  if (!isTRUE(item$success) ||
+      !identical(resource$format, "GPKG") ||
+      length(resource$url) != 1L || !startsWith(resource$url, "https://")) {
+    stop("Quebec LiDAR catalogue did not return the GeoPackage archive URL.", call. = FALSE)
+  }
+
+  metadata <- remote_file_metadata(resource$url)
+  if (metadata$status_code != 200L ||
+      (is.null(metadata$etag) && is.null(metadata$last_modified))) {
+    stop("Quebec LiDAR archive did not return usable HTTP version metadata (HTTP ",
+         metadata$status_code, ").", call. = FALSE)
+  }
+  metadata
+}
+
+extract_qc_lidar_index <- function(archive, dest_file) {
+  members <- utils::unzip(archive, list = TRUE)$Name
+  gpkg <- grep("\\.gpkg$", members, ignore.case = TRUE, value = TRUE)
+  if (length(gpkg) != 1L) {
+    stop("Expected one GeoPackage in the Quebec LiDAR archive.", call. = FALSE)
+  }
+
+  temp_dir <- tempfile(tmpdir = dirname(dest_file))
+  fs::dir_create(temp_dir)
+  on.exit(unlink(temp_dir, recursive = TRUE), add = TRUE)
+  extracted <- utils::unzip(archive, files = gpkg, exdir = temp_dir, junkpaths = TRUE)
+  sample <- sf::read_sf(extracted, query = "SELECT DATES_ACQUISITION FROM Index_Tuiles_LiDAR LIMIT 1")
+  if (nrow(sample) != 1L) {
+    stop("Quebec LiDAR tile index is empty.", call. = FALSE)
+  }
+  if (!file.rename(extracted, dest_file)) {
+    stop("Could not install the Quebec LiDAR tile index at ", dest_file, ".", call. = FALSE)
+  }
+
+  dest_file
+}
+
+summarize_qc_lidar_acquisitions <- function(index_file) {
+  tiles <- sf::read_sf(
+    index_file,
+    query = paste(
+      "SELECT DATES_ACQUISITION, COUNT(*) AS tiles",
+      "FROM Index_Tuiles_LiDAR GROUP BY DATES_ACQUISITION"
+    )
+  )
+  latest_dates <- qc_lidar_latest_dates(tiles$DATES_ACQUISITION)
+
+  tiles |>
+    dplyr::mutate(year = as.integer(substr(latest_dates, 1, 4)), latest_date = latest_dates) |>
+    dplyr::group_by(year) |>
+    dplyr::summarise(tiles = sum(tiles), latest_date = max(latest_date), .groups = "drop") |>
+    dplyr::arrange(dplyr::desc(year))
 }
 
 same_remote_metadata <- function(x, y, fields = c("url", "etag", "last_modified", "content_length")) {
@@ -265,7 +331,8 @@ download_file_if_changed <- function(
   metadata,
   dest_file,
   metadata_file,
-  compare_fields = c("url", "id", "modified")
+  compare_fields = c("url", "id", "modified"),
+  adopt_existing = TRUE
 ) {
   fs::dir_create(fs::path_dir(dest_file))
   existing_metadata <- NULL
@@ -281,7 +348,7 @@ download_file_if_changed <- function(
   # First-run adoption: if the file is already present locally and metadata is
   # missing, trust the local file and seed the metadata snapshot without
   # forcing a re-download.
-  if (output_exists && is.null(existing_metadata)) {
+  if (adopt_existing && output_exists && is.null(existing_metadata)) {
     jsonlite::write_json(metadata, metadata_file, auto_unbox = TRUE, pretty = TRUE)
     return(dest_file)
   }
@@ -349,47 +416,9 @@ run_scripts_with_env <- function(scripts, env, output_files, input_files = chara
 # dated coverage layer. This helper finds the previous layer without relying on
 # "latest file" logic inside the map script.
 previous_main_coverage_file <- function(current_file) {
-  pattern <- file.path("layers/ALS_coverage_layer/main", "ALS_coverage_all_*.gpkg")
-  files <- Sys.glob(pattern)
-
-  if (length(files) < 2) {
-    stop(
-      "Expected at least 2 files for main ALS coverage GPKG: ",
-      pattern,
-      call. = FALSE
-    )
-  }
-
-  stamps <- regmatches(
-    basename(files),
-    regexec("ALS_coverage_all_(\\d{8})\\.gpkg", basename(files))
-  )
-  stamps <- vapply(
-    stamps,
-    function(x) if (length(x) >= 2) x[[2]] else NA_character_,
-    character(1)
-  )
-  files <- files[!is.na(stamps)]
-  stamps <- stamps[!is.na(stamps)]
-
-  if (length(files) < 2) {
-    stop(
-      "Expected at least 2 files with a parseable date stamp for main ALS coverage GPKG.",
-      call. = FALSE
-    )
-  }
-
-  files <- files[order(stamps, decreasing = TRUE)][seq_len(2)]
-
-  normalized_current <- normalizePath(current_file, winslash = "/", mustWork = FALSE)
-  normalized_files <- normalizePath(files, winslash = "/", mustWork = FALSE)
-  previous <- files[normalized_files != normalized_current]
-
-  if (length(previous) == 0) {
-    stop("Could not identify a previous main coverage file.", call. = FALSE)
-  }
-
-  previous[1]
+  dates <- coverage_release_dates(main_release_templates[[1]])
+  previous <- dates[dates < coverage_release_stamp(current_file)]
+  sprintf(main_release_templates[[1]], head(previous, 1))
 }
 
 # Files created by the preprocessing stage. These paths are declared explicitly
@@ -456,33 +485,40 @@ preprocess_output_map <- list(
   )
 )
 
-# Versioned outputs created by the two processing scripts.
-coverage_main_file <- file.path(
-  "layers/ALS_coverage_layer/main",
-  glue("ALS_coverage_all_{target_version}.gpkg")
-)
+# The expensive processing stages write to stable paths. Date-stamped snapshots
+# live separately so a release never overwrites the preceding comparison layer.
+coverage_dir <- "layers/ALS_coverage_layer"
+working_dir <- file.path(coverage_dir, "working")
+coverage_main_file <- file.path(working_dir, "ALS_coverage_all.gpkg")
 coverage_clipped_file <- "layers/ALS_coverage_all_2025_clipped.rds"
-coverage_generalized_file <- file.path(
-  "layers/ALS_coverage_layer/generalized",
-  glue("ALS_coverage_all_{target_version}_generalized_v2.gpkg")
-)
-multitemporal_output_file <- file.path(
-  "layers/ALS_coverage_layer/multitemporal",
-  glue("ALS_coverage_multitemporal_{target_version}.gpkg")
-)
-overlap_output_file <- file.path(
-  "layers/ALS_coverage_layer/overlap",
-  glue("ALS_coverage_overlap_{target_version}.gpkg")
-)
+coverage_generalized_file <- file.path(working_dir, "ALS_coverage_all_generalized_v2.gpkg")
+multitemporal_output_file <- file.path(working_dir, "ALS_coverage_multitemporal.gpkg")
+overlap_output_file <- file.path(working_dir, "ALS_coverage_overlap.gpkg")
+
+main_release_templates <- file.path(coverage_dir, c(
+  "main/ALS_coverage_all_%s.gpkg",
+  "generalized/ALS_coverage_all_%s_generalized_v2.gpkg"
+))
+overlap_release_templates <- file.path(coverage_dir, c(
+  "multitemporal/ALS_coverage_multitemporal_%s.gpkg",
+  "overlap/ALS_coverage_overlap_%s.gpkg"
+))
+main_working_gpkgs <- c(coverage_main_file, coverage_generalized_file)
+overlap_working_gpkgs <- c(multitemporal_output_file, overlap_output_file)
+map_coverage_env <- function(main, overlaps = NULL) {
+  env <- c(COVERAGE_MAIN_FILE = main[[1]], COVERAGE_GENERALIZED_FILE = main[[2]])
+  if (!is.null(overlaps)) {
+    env <- c(env, MULTITEMPORAL_OUTPUT_FILE = overlaps[[1]], OVERLAP_OUTPUT_FILE = overlaps[[2]])
+  }
+  env
+}
+map_update_log_file <- function(current_file) {
+  glue("img/UpdateLog/map_newAcquisitions_{ymd(coverage_release_stamp(current_file))}.png")
+}
 
 processing_no_overlaps_outputs <- c(
-  coverage_main_file,
-  coverage_clipped_file,
-  coverage_generalized_file
-)
-processing_with_overlaps_outputs <- c(
-  multitemporal_output_file,
-  overlap_output_file
+  main_working_gpkgs,
+  coverage_clipped_file
 )
 
 map_main_outputs <- c(
@@ -503,19 +539,10 @@ map_focused_outputs <- c(
   "img/map1_ALS_coverage_focused2.png",
   "img/map4_ALS_overlap_focus2.png"
 )
-map_update_log_outputs <- glue("img/UpdateLog/map_newAcquisitions_{ymd(target_version)}.png")
 map_animation_frame_dir <- "img/animation_ALS_over_time_frames"
 map_animation_outputs <- c(
   "img/animation_ALS_over_time.gif",
   map_animation_frame_dir
-)
-
-# Static map outputs and the animation produced by the map scripts.
-map_outputs <- c(
-  map_main_outputs,
-  map_focused_outputs,
-  map_update_log_outputs,
-  map_animation_outputs
 )
 
 managed_unmanaged_outputs <- c(
@@ -550,10 +577,6 @@ site_outputs <- file.path(
 )
 
 list(
-  # Lightweight parameter target. Changing COVERAGE_VERSION invalidates the
-  # downstream stages that use dated output paths.
-  tar_target(workflow_version, target_version),
-
   # Track code files by stage. Keeping these narrow prevents a change in one
   # map/stat script from invalidating preprocessing and processing.
   tar_target(
@@ -578,7 +601,7 @@ list(
   ),
   tar_target(
     source_processing_with_overlaps_files,
-    c(source_core_files, processing_with_overlaps_scripts),
+    c(source_core_files, processing_with_overlaps_scripts, on_hearst_2007_path),
     format = "file"
   ),
   tar_target(
@@ -603,7 +626,8 @@ list(
   ),
   tar_target(
     source_stats_managed_unmanaged_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_coverageManagedUnmanaged.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_coverageManagedUnmanaged.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
@@ -613,22 +637,42 @@ list(
   ),
   tar_target(
     source_stats_table_over_time_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_theTable_v2.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3001_theTable_v2.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
     source_stats_multitemporal_files,
-    c(source_plot_files, "R/2000_maps_setup.R", "R/3003_coverageMultiTemporal.R"),
+    c(source_plot_files, "R/2000_maps_setup.R", "R/3003_coverageMultiTemporal.R",
+      "R/forest_mask_counts.R"),
     format = "file"
   ),
   tar_target(
     source_stats_acquisition_area_files,
-    c(source_core_files, "R/3004_acquisition_area_over_time.R"),
+    c(source_core_files, "R/3004_acquisition_area_over_time.R", "R/forest_mask_counts.R"),
     format = "file"
   ),
 
   # Track website source files separately from generated HTML.
   tar_target(qmd_inputs, qmd_files, format = "file"),
+
+  tar_target(
+    bc_status_remote_metadata,
+    remote_file_metadata(bc_status_url),
+    cue = tar_cue(mode = "always")
+  ),
+  tar_target(
+    bc_status_source_archive,
+    download_file_if_changed(
+      url = bc_status_url,
+      metadata = bc_status_remote_metadata,
+      dest_file = bc_status_archive,
+      metadata_file = bc_status_metadata_file,
+      compare_fields = c("url", "etag", "last_modified", "content_length"),
+      adopt_existing = FALSE
+    ),
+    format = "file"
+  ),
 
   # Online New Brunswick source check. The metadata target reads only HTTP
   # headers; the file target downloads/unzips only when those headers change.
@@ -665,6 +709,33 @@ list(
     format = "file"
   ),
   tar_target(
+    qc_lidar_index_remote_metadata,
+    qc_lidar_index_metadata(qc_lidar_index_resource_url),
+    cue = tar_cue(mode = "always")
+  ),
+  tar_target(
+    qc_lidar_index_source_archive,
+    download_file_if_changed(
+      url = qc_lidar_index_remote_metadata$url,
+      metadata = qc_lidar_index_remote_metadata,
+      dest_file = qc_lidar_index_archive,
+      metadata_file = qc_lidar_index_metadata_file,
+      compare_fields = c("url", "etag", "last_modified", "content_length"),
+      adopt_existing = FALSE
+    ),
+    format = "file"
+  ),
+  tar_target(
+    qc_lidar_index_source_file,
+    extract_qc_lidar_index(qc_lidar_index_source_archive, qc_lidar_index_file),
+    format = "file"
+  ),
+  tar_target(
+    qc_lidar_acquisition_summary,
+    summarize_qc_lidar_acquisitions(qc_lidar_index_source_file)
+  ),
+  tar_target(qc_lidar_legacy_file, qc_lidar_legacy_path, format = "file"),
+  tar_target(
     gc_metadata_remote_metadata,
     remote_file_metadata(gc_metadata_url),
     cue = tar_cue(mode = "always")
@@ -687,14 +758,7 @@ list(
     preprocess_ab,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_AB.R",
-      env = c(
-        SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
-      ),
+      env = c(SKIP_PROJECT_THEME = "true"),
       output_files = preprocess_output_map$preprocess_ab,
       input_files = c(source_core_files, "R/1001_preprocess_AB.R", ab_frip_source_files)
     ),
@@ -706,14 +770,10 @@ list(
       scripts = "R/1001_preprocess_BC.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
+        BC_STATUS_ARCHIVE = bc_status_source_archive
       ),
       output_files = preprocess_output_map$preprocess_bc,
-      input_files = c(source_core_files, "R/1001_preprocess_BC.R")
+      input_files = c(source_core_files, "R/1001_preprocess_BC.R", bc_status_source_archive)
     ),
     format = "file"
   ),
@@ -723,11 +783,8 @@ list(
       scripts = "R/1001_preprocess_NB.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
         NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
+        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file
       ),
       output_files = preprocess_output_map$preprocess_nb,
       input_files = c(
@@ -743,17 +800,15 @@ list(
     preprocess_ns,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_NS.R",
-      env = c(
-        SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
-      ),
+      env = c(SKIP_PROJECT_THEME = "true"),
       output_files = preprocess_output_map$preprocess_ns,
       input_files = c(source_core_files, "R/1001_preprocess_NS.R")
     ),
+    format = "file"
+  ),
+  tar_target(
+    on_prf_boundary_files,
+    paste0(tools::file_path_sans_ext(on_prf_boundary_path), c(".shp", ".shx", ".dbf", ".prj")),
     format = "file"
   ),
   tar_target(
@@ -762,14 +817,13 @@ list(
       scripts = "R/1001_preprocess_ON.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
         ON_TILE_INDEX_FILE = on_tile_index_source_file
       ),
       output_files = preprocess_output_map$preprocess_on,
-      input_files = c(source_core_files, "R/1001_preprocess_ON.R", on_tile_index_source_file)
+      input_files = c(
+        source_core_files, "R/1001_preprocess_ON.R", on_tile_index_source_file,
+        on_prf_boundary_files
+      )
     ),
     format = "file"
   ),
@@ -777,14 +831,7 @@ list(
     preprocess_pei,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_PEI.R",
-      env = c(
-        SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
-      ),
+      env = c(SKIP_PROJECT_THEME = "true"),
       output_files = preprocess_output_map$preprocess_pei,
       input_files = c(source_core_files, "R/1001_preprocess_PEI.R")
     ),
@@ -796,14 +843,14 @@ list(
       scripts = "R/1001_preprocess_QC_v2.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
+        QC_LIDAR_LEGACY_FILE = qc_lidar_legacy_file,
+        QC_LIDAR_INDEX_FILE = qc_lidar_index_source_file
       ),
       output_files = preprocess_output_map$preprocess_qc,
-      input_files = c(source_core_files, "R/1001_preprocess_QC_v2.R")
+      input_files = c(
+        source_core_files, "R/1001_preprocess_QC_v2.R", "R/quebec_lidar.R",
+        qc_lidar_legacy_file, qc_lidar_index_source_file
+      )
     ),
     format = "file"
   ),
@@ -811,14 +858,7 @@ list(
     preprocess_sk,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_SK.R",
-      env = c(
-        SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
-      ),
+      env = c(SKIP_PROJECT_THEME = "true"),
       output_files = preprocess_output_map$preprocess_sk,
       input_files = c(source_core_files, "R/1001_preprocess_SK.R")
     ),
@@ -830,11 +870,7 @@ list(
       scripts = "R/1001_preprocess_GC.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD2013_FILE = nb_lidar_index_source_files[[1]],
-        NB_LIDAR_INDEX_CGVD1928_FILE = nb_lidar_index_cgvd1928_file,
-        ON_TILE_INDEX_FILE = on_tile_index_source_file
+        GC_METADATA_GDB_FILE = gc_metadata_source_files[[1]]
       ),
       output_files = preprocess_output_map$preprocess_gc,
       input_files = c(
@@ -877,7 +913,6 @@ list(
       scripts = processing_no_overlaps_scripts,
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
         COVERAGE_MAIN_FILE = coverage_main_file,
         COVERAGE_CLIPPED_FILE = coverage_clipped_file,
         COVERAGE_GENERALIZED_FILE = coverage_generalized_file
@@ -893,20 +928,36 @@ list(
       scripts = processing_with_overlaps_scripts,
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
         MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
         OVERLAP_OUTPUT_FILE = overlap_output_file
       ),
-      output_files = processing_with_overlaps_outputs,
+      output_files = overlap_working_gpkgs,
       input_files = c(source_processing_with_overlaps_files, preprocessing)
     ),
     format = "file"
   ),
 
-  # Previous coverage layer used only for the update-log map.
+  # Ignore GeoPackage bookkeeping timestamps when deciding whether to publish.
+  tar_target(
+    main_coverage_fingerprints,
+    coverage_fingerprints(processing_no_overlaps[seq_along(main_working_gpkgs)])
+  ),
+  tar_target(overlap_coverage_fingerprints, coverage_fingerprints(processing_with_overlaps)),
+  tar_target(
+    main_release,
+    publish_coverage(main_working_gpkgs, main_coverage_fingerprints, main_release_templates),
+    format = "file"
+  ),
+  tar_target(
+    overlap_release,
+    publish_coverage(overlap_working_gpkgs, overlap_coverage_fingerprints, overlap_release_templates),
+    format = "file"
+  ),
+
+  # Select the previous snapshot only after the current snapshot is known.
   tar_target(
     previous_main_coverage,
-    previous_main_coverage_file(coverage_main_file),
+    previous_main_coverage_file(main_release[[1]]),
     format = "file"
   ),
 
@@ -915,19 +966,9 @@ list(
     maps_main,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/2000_maps_main.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release, overlap_release),
       output_files = map_main_outputs,
-      input_files = c(
-        source_maps_main_files,
-        processing_no_overlaps,
-        processing_with_overlaps
-      )
+      input_files = source_maps_main_files
     ),
     format = "file"
   ),
@@ -935,42 +976,29 @@ list(
     maps_focused,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/2000_maps_focused.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release, overlap_release),
       output_files = map_focused_outputs,
-      input_files = c(
-        source_maps_focused_files,
-        processing_no_overlaps,
-        processing_with_overlaps
-      )
+      input_files = source_maps_focused_files
     ),
     format = "file"
   ),
   tar_target(
     map_update_log,
-    run_scripts_with_env(
-      scripts = c("R/2000_maps_setup.R", "R/2000_maps_updateLog.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file,
-        UPDATE_LOG_CURRENT_FILE = coverage_main_file,
-        UPDATE_LOG_PREVIOUS_FILE = previous_main_coverage
-      ),
-      output_files = map_update_log_outputs,
-      input_files = c(
-        source_map_update_log_files,
-        processing_no_overlaps,
-        previous_main_coverage
+    if (length(previous_main_coverage)) {
+      run_scripts_with_env(
+        scripts = c("R/2000_maps_setup.R", "R/2000_maps_updateLog.R"),
+        env = c(
+          map_coverage_env(main_release),
+          UPDATE_LOG_CURRENT_FILE = main_release[[1]],
+          UPDATE_LOG_PREVIOUS_FILE = previous_main_coverage
+        ),
+        output_files = map_update_log_file(main_release[[1]]),
+        input_files = source_map_update_log_files
       )
-    ),
+    } else {
+      message("No previous main coverage release; skipping the update-log map.")
+      character()
+    },
     format = "file"
   ),
   tar_target(
@@ -978,15 +1006,11 @@ list(
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/2000_maps_animation.R"),
       env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file,
+        map_coverage_env(main_release, overlap_release),
         MAP_ANIMATION_FRAME_DIR = map_animation_frame_dir
       ),
       output_files = map_animation_outputs,
-      input_files = c(source_map_animation_files, processing_with_overlaps)
+      input_files = source_map_animation_files
     ),
     format = "file"
   ),
@@ -994,15 +1018,9 @@ list(
     stats_managed_unmanaged,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/3001_coverageManagedUnmanaged.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release),
       output_files = managed_unmanaged_outputs,
-      input_files = c(source_stats_managed_unmanaged_files, processing_no_overlaps)
+      input_files = source_stats_managed_unmanaged_files
     ),
     format = "file"
   ),
@@ -1010,17 +1028,10 @@ list(
     stats_table_summary,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/3001_theTable.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release),
       output_files = table_summary_outputs,
       input_files = c(
         source_stats_table_summary_files,
-        processing_no_overlaps,
         stats_managed_unmanaged
       )
     ),
@@ -1030,17 +1041,10 @@ list(
     stats_table_over_time,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/3001_theTable_v2.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release),
       output_files = table_over_time_outputs,
       input_files = c(
         source_stats_table_over_time_files,
-        processing_no_overlaps,
         stats_managed_unmanaged,
         stats_table_summary
       )
@@ -1051,17 +1055,10 @@ list(
     stats_multitemporal,
     run_scripts_with_env(
       scripts = c("R/2000_maps_setup.R", "R/3003_coverageMultiTemporal.R"),
-      env = c(
-        COVERAGE_VERSION = workflow_version,
-        COVERAGE_MAIN_FILE = coverage_main_file,
-        COVERAGE_GENERALIZED_FILE = coverage_generalized_file,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file,
-        OVERLAP_OUTPUT_FILE = overlap_output_file
-      ),
+      env = map_coverage_env(main_release, overlap_release),
       output_files = summary_multitemporal_outputs,
       input_files = c(
         source_stats_multitemporal_files,
-        processing_with_overlaps,
         stats_managed_unmanaged
       )
     ),
@@ -1073,13 +1070,11 @@ list(
       scripts = "R/3004_acquisition_area_over_time.R",
       env = c(
         SKIP_PROJECT_THEME = "true",
-        COVERAGE_VERSION = workflow_version,
-        MULTITEMPORAL_OUTPUT_FILE = multitemporal_output_file
+        MULTITEMPORAL_OUTPUT_FILE = overlap_release[[1]]
       ),
       output_files = acquisition_area_over_time_outputs,
       input_files = c(
         source_stats_acquisition_area_files,
-        processing_with_overlaps,
         stats_managed_unmanaged
       )
     ),
@@ -1091,6 +1086,8 @@ list(
     website,
     {
       invisible(c(
+        main_release,
+        overlap_release,
         maps_main,
         maps_focused,
         map_update_log,

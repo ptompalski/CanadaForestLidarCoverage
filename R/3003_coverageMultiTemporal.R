@@ -1,5 +1,7 @@
 # purpose of this script is to calculate summary statistics about the multitemporal coverage
 
+source("R/forest_mask_counts.R", local = TRUE)
+
 coverage_managed_unmanaged_file <- Sys.getenv(
   "COVERAGE_MANAGED_UNMANAGED_FILE",
   unset = "layers/coverageManagedUnmanaged.rds"
@@ -57,13 +59,7 @@ manage_unmanaged_v2 <- rast(managed_forest_mask_path)
 # replace NA with a value (to compare total areas of all classes to areas of jurisdictions)
 manage_unmanaged_v2 <- subst(manage_unmanaged_v2, NA, 3)
 
-ex_O1 <- terra::extract(
-  manage_unmanaged_v2,
-  vect(O1),
-  fun = table,
-  na.rm = TRUE,
-  bind = TRUE
-)
+ex_O1 <- forest_mask_counts(manage_unmanaged_v2, vect(O1))
 
 
 ex_O1$Province <- O1$Province

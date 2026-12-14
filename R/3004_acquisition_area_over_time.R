@@ -3,6 +3,8 @@
 # a) total or cumulative area of acquisitions by year, including overlaps (overlaps counted)
 # b) total or cumulative area of acquisitions by year, but excluding overlaps
 
+source("R/forest_mask_counts.R", local = TRUE)
+
 # using data with acquisitions by year (not dissolved)
 coverage_managed_unmanaged_file <- Sys.getenv(
   "COVERAGE_MANAGED_UNMANAGED_FILE",
@@ -156,13 +158,7 @@ ALS_coverage_by_year_class_dissolved <-
 Q_raw <- Q %>%
   dplyr::mutate(poly_id = dplyr::row_number())
 
-ex_raw <- terra::extract(
-  manage_unmanaged_v2,
-  terra::vect(Q_raw),
-  fun = table,
-  na.rm = TRUE,
-  bind = TRUE
-)
+ex_raw <- forest_mask_counts(manage_unmanaged_v2, terra::vect(Q_raw))
 
 ex_raw$Province <- Q_raw$Province
 ex_raw$YEAR <- Q_raw$YEAR

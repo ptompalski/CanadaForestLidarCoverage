@@ -10,25 +10,12 @@ if (!requireNamespace("targets", quietly = TRUE)) {
   )
 }
 
-# Edit this value when producing a new dated coverage release, or override it
-# before sourcing this script with Sys.setenv(COVERAGE_VERSION = "YYYYMMDD").
-# coverage_version <- "20260429"
-coverage_version <- Sys.getenv(
-  "COVERAGE_VERSION",
-  unset = format(Sys.Date(), "%Y%m%d")
-)
-Sys.setenv(COVERAGE_VERSION = coverage_version)
-
-# Set TARGETS_WORKERS before sourcing this script to control the number of
-# concurrent local worker processes. The default is conservative because the
-# geospatial stages can be memory intensive on Windows.
-targets_workers <- 8 #Sys.getenv("TARGETS_WORKERS", unset = "8")
-Sys.setenv(TARGETS_WORKERS = targets_workers)
-
-workers_n <- suppressWarnings(as.integer(targets_workers))
+# Use one worker by default because the spatial stages can be memory intensive.
+workers_n <- 8 #suppressWarnings(as.integer(Sys.getenv("TARGETS_WORKERS", unset = "1")))
 if (is.na(workers_n) || workers_n < 1L) {
   workers_n <- 1L
 }
+Sys.setenv(TARGETS_WORKERS = workers_n)
 
 if (workers_n > 1L) {
   message("Running targets with ", workers_n, " local workers.")

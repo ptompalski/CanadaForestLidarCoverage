@@ -32,7 +32,35 @@ coverage_layers <- read_preprocessed_coverage(
   )
 )
 
-M <- do.call(rbind, coverage_layers)
+# Keep the dissolved Ontario coverage except at PRF, where the full survey
+# history is known and already recorded in the undissolved layer.
+on_prf_coverage <- st_read(
+  preprocessed_coverage_path("ON"),
+  quiet = TRUE
+) %>%
+  filter(source_provider == "Petawawa Research Forest")
+coverage_layers$ON <- coverage_layers$ON %>%
+  filter(source_provider != "Petawawa Research Forest") %>%
+  bind_rows(on_prf_coverage)
+
+# Use the supplied FMU boundary as a proxy for the 2007 Hearst survey.
+hearst_boundary <- st_read(paste0("/vsizip/", on_hearst_2007_path), quiet = TRUE) %>%
+  st_zm() %>%
+  st_transform(the_crs) %>%
+  clean_coverage_polygons()
+
+hearst_2007 <- st_sf(
+  Province = "ON",
+  YEAR = 2007L,
+  PPM = 0.82,
+  area = as.numeric(st_area(hearst_boundary)),
+  isAvailable = NA_real_,
+  source_provider = "Hearst 2007 (Romeo Malette Forest FMU boundary proxy)",
+  source_access = "Not verified",
+  geom = st_geometry(hearst_boundary)
+)
+
+M <- rbind(do.call(rbind, coverage_layers), hearst_2007)
 provinces2 <- read_province_boundaries()
 M <- st_intersection(M, provinces2)
 M <- clip_to_forested_ecozones(M)

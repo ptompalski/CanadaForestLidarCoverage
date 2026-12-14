@@ -10,6 +10,7 @@ bc_output_paths <- coverage_output_paths("BC")
 
 bc_source_dir <- "layers/source_layers/BC"
 bc_status_pattern <- file.path(bc_source_dir, "Provincial_ALS_Status_*.shp")
+bc_status_stamp_regex <- "^Provincial_ALS_Status_(\\d{8,12})\\.shp$"
 bc_status_available <- c(
   "Completed",
   "acquired_complete",
@@ -26,7 +27,7 @@ bc_date_year <- function(x) {
 read_bc_status_layer <- function(file) {
   snapshot_stamp <- str_match(
     basename(file),
-    "Provincial_ALS_Status_(\\d{8,12})\\.shp"
+    bc_status_stamp_regex
   )[, 2]
   snapshot_year <- bc_date_year(snapshot_stamp)
 
@@ -112,13 +113,25 @@ ALS_BC_2022 <- st_read(
 ALS_BC_2022 %<>% mutate(YEAR = 2022, PPM = 8)
 ALS_BC_2022 %<>% dissolve_coverage()
 
-# new ALS acquisitions from the newest provincial status snapshot.
-# When a new Provincial_ALS_Status_*.shp is added, this automatically uses it.
-bc_status_file <- latest_file_by_pattern(
-  pattern = bc_status_pattern,
-  stamp_regex = "Provincial_ALS_Status_(\\d{8,12})\\.shp",
-  label = "BC provincial ALS status layer"
-)
+bc_status_archive <- Sys.getenv("BC_STATUS_ARCHIVE")
+if (nzchar(bc_status_archive)) {
+  bc_status_members <- utils::unzip(bc_status_archive, list = TRUE)$Name
+  bc_status_stamps <- str_match(basename(bc_status_members), bc_status_stamp_regex)[, 2]
+  if (all(is.na(bc_status_stamps))) {
+    stop("No dated BC provincial ALS status shapefile found in ", bc_status_archive)
+  }
+  bc_status_member <- bc_status_members[order(bc_status_stamps, decreasing = TRUE, na.last = NA)[1]]
+  bc_status_file <- paste0(
+    "/vsizip/", normalizePath(bc_status_archive, winslash = "/", mustWork = TRUE),
+    "/", bc_status_member
+  )
+} else {
+  bc_status_file <- latest_file_by_pattern(
+    pattern = bc_status_pattern,
+    stamp_regex = bc_status_stamp_regex,
+    label = "BC provincial ALS status layer"
+  )
+}
 message("Using BC provincial ALS status layer: ", basename(bc_status_file))
 ALS_BC_status <- read_bc_status_layer(bc_status_file)
 

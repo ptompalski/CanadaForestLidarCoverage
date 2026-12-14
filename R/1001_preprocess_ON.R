@@ -266,11 +266,51 @@ ALS_ON <- ALS_ON_wDensity %>%
   assign_province_by_location() %>%
   group_by(Province, YEAR, PPM) %>%
   summarize(geometry = st_union(geometry), .groups = "drop") %>%
-  mutate(
-    area = units::set_units(as.numeric(st_area(geometry)), m^2),
-    isAvailable = 2
+  mutate(isAvailable = 2) %>%
+  add_source_metadata("ON GeoHub / LIO", "Open point cloud and derivatives")
+
+prf_boundary <- st_read(on_prf_boundary_path, quiet = TRUE) %>%
+  st_zm() %>%
+  st_transform(the_crs) %>%
+  clean_coverage_polygons() %>%
+  st_geometry() %>%
+  st_union()
+
+prf_early <- st_sf(
+  YEAR = c(2005L, 2012L, 2016L),
+  PPM = c(0.5, 10, 5),
+  geometry = rep(prf_boundary, 3)
+)
+
+# Use the provincial footprint for the single-photon surveys, with PRF density
+# only inside the research forest.
+prf_provincial_years <- c(2018L, 2022L)
+prf_provincial <- ALS_ON %>%
+  filter(Province == "ON", YEAR %in% prf_provincial_years)
+prf_single_photon <- prf_provincial %>%
+  select(YEAR) %>%
+  st_intersection(prf_boundary) %>%
+  clean_coverage_polygons() %>%
+  filter(!st_is_empty(geometry)) %>%
+  mutate(PPM = 32) %>%
+  dissolve_coverage()
+if (!setequal(prf_single_photon$YEAR, prf_provincial_years)) {
+  stop("Expected both 2018 and 2022 provincial acquisitions to overlap PRF.", call. = FALSE)
+}
+
+prf_coverage <- bind_rows(prf_early, prf_single_photon) %>%
+  mutate(Province = "ON", isAvailable = 1) %>%
+  add_source_metadata("Petawawa Research Forest", "Open point cloud and derivatives")
+
+ALS_ON <- ALS_ON %>%
+  filter(Province != "ON" | !YEAR %in% prf_provincial_years) %>%
+  bind_rows(
+    prf_provincial %>% st_difference(prf_boundary) %>% clean_coverage_polygons(),
+    prf_coverage
   ) %>%
-  add_source_metadata("ON GeoHub / LIO", "Open point cloud and derivatives") %>%
+  mutate(
+    area = units::set_units(as.numeric(st_area(geometry)), m^2)
+  ) %>%
   relocate(Province, YEAR, PPM, area, isAvailable, source_provider, source_access)
 
 st_write(ALS_ON, dsn = on_output_paths$file, append = FALSE)

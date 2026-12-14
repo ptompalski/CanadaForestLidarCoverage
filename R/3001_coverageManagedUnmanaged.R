@@ -1,5 +1,7 @@
 #how much ALS by managed/unmanaged by province
 
+source("R/forest_mask_counts.R", local = TRUE)
+
 coverage_managed_unmanaged_file <- Sys.getenv(
   "COVERAGE_MANAGED_UNMANAGED_FILE",
   unset = "layers/coverageManagedUnmanaged.rds"
@@ -31,28 +33,22 @@ D_jurisdiction <- terra::aggregate(
 manage_unmanaged_v2 <- subst(manage_unmanaged_v2, NA, 3)
 
 # how many pixels of each class within each acquisition area
-EXTR <- terra::extract(manage_unmanaged_v2, D_jurisdiction, fun = table)
+EXTR <- forest_mask_counts(manage_unmanaged_v2, D_jurisdiction)
 
 
 # how many pixels of each class within each province
-EXTR_prov <- terra::extract(manage_unmanaged_v2, provinces, fun = table)
-
-
-EXTR
-
+EXTR_prov <- forest_mask_counts(manage_unmanaged_v2, provinces)
 
 EXTR$jurisdiction <- D_jurisdiction$Province
 EXTR_prov$jurisdiction <- toupper(provinces$PROV)
 
 x1 <- EXTR_prov %>%
-  dplyr::select(-ID) %>%
   pivot_longer(-jurisdiction, names_to = "class", values_to = "area_prov")
 
 x2 <- EXTR %>%
-  dplyr::select(-ID) %>%
   pivot_longer(-jurisdiction, names_to = "class", values_to = "area_ALS")
 
-X <- left_join(x1, x2)
+X <- left_join(x1, x2, by = c("jurisdiction", "class"))
 
 X <- X %>% mutate(across(starts_with("area_"), ~ 250 * 250 * .x / 10000))
 
