@@ -76,6 +76,12 @@ plot_source_files <- c(
   "R/config/theme.R"
 )
 
+# BC publishes dated status shapefiles inside a ZIP with a stable URL.
+bc_status_url <- "https://nrs.objectstore.gov.bc.ca/sihgte/FAIB_ProvLidarForestProduct_Distribution/Provincial_ALS_Status.zip"
+bc_status_dir <- "layers/source_layers/BC"
+bc_status_archive <- file.path(bc_status_dir, "Provincial_ALS_Status.zip")
+bc_status_metadata_file <- file.path(bc_status_dir, "Provincial_ALS_Status_headers.json")
+
 # GeoNB publishes the New Brunswick lidar index as a ZIP download. The HEAD
 # request is cheap and lets us detect remote changes without downloading the ZIP.
 nb_lidar_index_url <- "https://geonb.snb.ca/downloads/lidar_index/geonb_li-idl_shp.zip"
@@ -262,7 +268,8 @@ download_file_if_changed <- function(
   metadata,
   dest_file,
   metadata_file,
-  compare_fields = c("url", "id", "modified")
+  compare_fields = c("url", "id", "modified"),
+  adopt_existing = TRUE
 ) {
   fs::dir_create(fs::path_dir(dest_file))
   existing_metadata <- NULL
@@ -278,7 +285,7 @@ download_file_if_changed <- function(
   # First-run adoption: if the file is already present locally and metadata is
   # missing, trust the local file and seed the metadata snapshot without
   # forcing a re-download.
-  if (output_exists && is.null(existing_metadata)) {
+  if (adopt_existing && output_exists && is.null(existing_metadata)) {
     jsonlite::write_json(metadata, metadata_file, auto_unbox = TRUE, pretty = TRUE)
     return(dest_file)
   }
@@ -583,6 +590,24 @@ list(
   # Track website source files separately from generated HTML.
   tar_target(qmd_inputs, qmd_files, format = "file"),
 
+  tar_target(
+    bc_status_remote_metadata,
+    remote_file_metadata(bc_status_url),
+    cue = tar_cue(mode = "always")
+  ),
+  tar_target(
+    bc_status_source_archive,
+    download_file_if_changed(
+      url = bc_status_url,
+      metadata = bc_status_remote_metadata,
+      dest_file = bc_status_archive,
+      metadata_file = bc_status_metadata_file,
+      compare_fields = c("url", "etag", "last_modified", "content_length"),
+      adopt_existing = FALSE
+    ),
+    format = "file"
+  ),
+
   # Online New Brunswick source check. The metadata target reads only HTTP
   # headers; the file target downloads/unzips only when those headers change.
   tar_target(
@@ -650,9 +675,12 @@ list(
     preprocess_bc,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_BC.R",
-      env = c(SKIP_PROJECT_THEME = "true"),
+      env = c(
+        SKIP_PROJECT_THEME = "true",
+        BC_STATUS_ARCHIVE = bc_status_source_archive
+      ),
       output_files = preprocess_output_map$preprocess_bc,
-      input_files = c(source_core_files, "R/1001_preprocess_BC.R")
+      input_files = c(source_core_files, "R/1001_preprocess_BC.R", bc_status_source_archive)
     ),
     format = "file"
   ),

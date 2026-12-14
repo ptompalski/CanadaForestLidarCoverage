@@ -21,9 +21,11 @@ Multiple changes on the same day update that day's snapshot.
 The first run after switching to this workflow rebuilds the working layers.
 Later runs do not rerun processing merely because the date changes.
 
-The New Brunswick lidar index is checked online using HTTP headers from the
-GeoNB SHP ZIP download. The ZIP is downloaded and unzipped only when the remote
-`ETag`, `Last-Modified`, or `Content-Length` changes.
+The BC provincial ALS status archive and the GeoNB lidar index ZIP are checked
+using HTTP headers. The pipeline downloads either ZIP when the cached copy is
+missing or its `ETag`, `Last-Modified`, or `Content-Length` changes. BC
+preprocessing uses the newest dated status shapefile inside the archive;
+sourcing the BC script directly still uses the newest local shapefile by default.
 
 Useful commands:
 
