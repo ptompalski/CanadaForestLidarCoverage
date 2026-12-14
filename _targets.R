@@ -24,6 +24,7 @@ suppressPackageStartupMessages({
 })
 
 source("R/coverage_release.R", local = TRUE)
+source("R/quebec_lidar.R", local = TRUE)
 
 target_controller <- NULL
 if (target_workers > 1L) {
@@ -110,6 +111,13 @@ on_tile_index_file <- file.path(
   "FRI_Leaf_On_Tile_Index_GeoPackage.gpkg"
 )
 
+qc_lidar_index_resource_url <- "https://www.donneesquebec.ca/recherche/api/3/action/resource_show?id=f979dbc2-85fa-40ff-a8ea-706731078589"
+qc_lidar_index_dir <- "layers/source_layers/QC"
+qc_lidar_index_archive <- file.path(qc_lidar_index_dir, "Index_lidar_GPKG.zip")
+qc_lidar_index_metadata_file <- file.path(qc_lidar_index_dir, "Index_lidar_remote.json")
+qc_lidar_index_file <- file.path(qc_lidar_index_dir, "Index_lidar_current.gpkg")
+qc_lidar_legacy_path <- file.path(qc_lidar_index_dir, "INDEX_LiDAR.gpkg")
+
 ab_frip_source_file_base <- file.path(
   "layers/source_layers/AB/shapfiles/FRIP",
   "LiDAR_AOI_Alberta_info_diss"
@@ -165,6 +173,67 @@ arcgis_item_metadata <- function(url) {
     modified = unname(item$modified),
     type = unname(item$type)
   )
+}
+
+qc_lidar_index_metadata <- function(resource_url) {
+  response <- curl::curl_fetch_memory(resource_url)
+  if (response$status_code != 200L) {
+    stop("Quebec LiDAR catalogue check failed (HTTP ", response$status_code, ").", call. = FALSE)
+  }
+  item <- jsonlite::fromJSON(rawToChar(response$content))
+  resource <- item$result
+  if (!isTRUE(item$success) ||
+      !identical(resource$format, "GPKG") ||
+      length(resource$url) != 1L || !startsWith(resource$url, "https://")) {
+    stop("Quebec LiDAR catalogue did not return the GeoPackage archive URL.", call. = FALSE)
+  }
+
+  metadata <- remote_file_metadata(resource$url)
+  if (metadata$status_code != 200L ||
+      (is.null(metadata$etag) && is.null(metadata$last_modified))) {
+    stop("Quebec LiDAR archive did not return usable HTTP version metadata (HTTP ",
+         metadata$status_code, ").", call. = FALSE)
+  }
+  metadata
+}
+
+extract_qc_lidar_index <- function(archive, dest_file) {
+  members <- utils::unzip(archive, list = TRUE)$Name
+  gpkg <- grep("\\.gpkg$", members, ignore.case = TRUE, value = TRUE)
+  if (length(gpkg) != 1L) {
+    stop("Expected one GeoPackage in the Quebec LiDAR archive.", call. = FALSE)
+  }
+
+  temp_dir <- tempfile(tmpdir = dirname(dest_file))
+  fs::dir_create(temp_dir)
+  on.exit(unlink(temp_dir, recursive = TRUE), add = TRUE)
+  extracted <- utils::unzip(archive, files = gpkg, exdir = temp_dir, junkpaths = TRUE)
+  sample <- sf::read_sf(extracted, query = "SELECT DATES_ACQUISITION FROM Index_Tuiles_LiDAR LIMIT 1")
+  if (nrow(sample) != 1L) {
+    stop("Quebec LiDAR tile index is empty.", call. = FALSE)
+  }
+  if (!file.rename(extracted, dest_file)) {
+    stop("Could not install the Quebec LiDAR tile index at ", dest_file, ".", call. = FALSE)
+  }
+
+  dest_file
+}
+
+summarize_qc_lidar_acquisitions <- function(index_file) {
+  tiles <- sf::read_sf(
+    index_file,
+    query = paste(
+      "SELECT DATES_ACQUISITION, COUNT(*) AS tiles",
+      "FROM Index_Tuiles_LiDAR GROUP BY DATES_ACQUISITION"
+    )
+  )
+  latest_dates <- qc_lidar_latest_dates(tiles$DATES_ACQUISITION)
+
+  tiles |>
+    dplyr::mutate(year = as.integer(substr(latest_dates, 1, 4)), latest_date = latest_dates) |>
+    dplyr::group_by(year) |>
+    dplyr::summarise(tiles = sum(tiles), latest_date = max(latest_date), .groups = "drop") |>
+    dplyr::arrange(dplyr::desc(year))
 }
 
 same_remote_metadata <- function(x, y, fields = c("url", "etag", "last_modified", "content_length")) {
@@ -640,6 +709,33 @@ list(
     format = "file"
   ),
   tar_target(
+    qc_lidar_index_remote_metadata,
+    qc_lidar_index_metadata(qc_lidar_index_resource_url),
+    cue = tar_cue(mode = "always")
+  ),
+  tar_target(
+    qc_lidar_index_source_archive,
+    download_file_if_changed(
+      url = qc_lidar_index_remote_metadata$url,
+      metadata = qc_lidar_index_remote_metadata,
+      dest_file = qc_lidar_index_archive,
+      metadata_file = qc_lidar_index_metadata_file,
+      compare_fields = c("url", "etag", "last_modified", "content_length"),
+      adopt_existing = FALSE
+    ),
+    format = "file"
+  ),
+  tar_target(
+    qc_lidar_index_source_file,
+    extract_qc_lidar_index(qc_lidar_index_source_archive, qc_lidar_index_file),
+    format = "file"
+  ),
+  tar_target(
+    qc_lidar_acquisition_summary,
+    summarize_qc_lidar_acquisitions(qc_lidar_index_source_file)
+  ),
+  tar_target(qc_lidar_legacy_file, qc_lidar_legacy_path, format = "file"),
+  tar_target(
     gc_metadata_remote_metadata,
     remote_file_metadata(gc_metadata_url),
     cue = tar_cue(mode = "always")
@@ -711,6 +807,11 @@ list(
     format = "file"
   ),
   tar_target(
+    on_prf_boundary_files,
+    paste0(tools::file_path_sans_ext(on_prf_boundary_path), c(".shp", ".shx", ".dbf", ".prj")),
+    format = "file"
+  ),
+  tar_target(
     preprocess_on,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_ON.R",
@@ -719,7 +820,10 @@ list(
         ON_TILE_INDEX_FILE = on_tile_index_source_file
       ),
       output_files = preprocess_output_map$preprocess_on,
-      input_files = c(source_core_files, "R/1001_preprocess_ON.R", on_tile_index_source_file)
+      input_files = c(
+        source_core_files, "R/1001_preprocess_ON.R", on_tile_index_source_file,
+        on_prf_boundary_files
+      )
     ),
     format = "file"
   ),
@@ -737,9 +841,16 @@ list(
     preprocess_qc,
     run_scripts_with_env(
       scripts = "R/1001_preprocess_QC_v2.R",
-      env = c(SKIP_PROJECT_THEME = "true"),
+      env = c(
+        SKIP_PROJECT_THEME = "true",
+        QC_LIDAR_LEGACY_FILE = qc_lidar_legacy_file,
+        QC_LIDAR_INDEX_FILE = qc_lidar_index_source_file
+      ),
       output_files = preprocess_output_map$preprocess_qc,
-      input_files = c(source_core_files, "R/1001_preprocess_QC_v2.R")
+      input_files = c(
+        source_core_files, "R/1001_preprocess_QC_v2.R", "R/quebec_lidar.R",
+        qc_lidar_legacy_file, qc_lidar_index_source_file
+      )
     ),
     format = "file"
   ),

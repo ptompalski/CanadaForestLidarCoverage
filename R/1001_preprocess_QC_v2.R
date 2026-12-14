@@ -3,35 +3,49 @@
 if (!exists("the_crs") || !exists("coverage_output_paths")) {
   source("R/0000_setup.R")
 }
+if (!exists("qc_lidar_latest_dates")) {
+  source("R/quebec_lidar.R", local = TRUE)
+}
 
-# file downloaded from https://diffusion.mern.gouv.qc.ca/diffusion/RGQ/Imagerie/Index/Lidar/
-# P <- st_layers("layers/source_layers/QC/INDEX_LiDAR.gpkg")
-qc_source_file <- "layers/source_layers/QC/INDEX_LiDAR.gpkg"
-qc_source_layer <- "Index_Tuiles_LiDAR"
+# https://www.donneesquebec.ca/recherche/dataset/donnees-lidar-du-quebec
+qc_legacy_file <- Sys.getenv("QC_LIDAR_LEGACY_FILE", unset = "layers/source_layers/QC/INDEX_LiDAR.gpkg")
+qc_current_file <- Sys.getenv("QC_LIDAR_INDEX_FILE", unset = "layers/source_layers/QC/Index_lidar_current.gpkg")
 qc_output_paths <- coverage_output_paths("QC")
 
-ALS_QC <- read_sf(
-  qc_source_file,
-  layer = qc_source_layer
+qc_legacy <- read_sf(
+  qc_legacy_file,
+  query = paste(
+    "SELECT geom, UUID, NOM_DOCU, PROJET, ANNEE_FIN AS YEAR, DENSITE_POINT_M2 AS PPM",
+    "FROM Index_Tuiles_LiDAR WHERE DENSITE_POINT_M2 <> 999"
+  )
+) %>%
+  filter(!st_is_empty(st_geometry(.)))
+qc_legacy_keys <- qc_legacy %>%
+  st_drop_geometry() %>%
+  select(UUID, NOM_DOCU, PROJET, YEAR)
+
+# Keep legacy point-density values when the current index lists the same tile.
+qc_current <- read_sf(
+  qc_current_file,
+  query = "SELECT geom, UUID, NOM_TUILE, PROJET, DATES_ACQUISITION, DENSITE FROM Index_Tuiles_LiDAR"
+) %>%
+  anti_join(qc_legacy_keys, by = "UUID", na_matches = "never") %>%
+  mutate(YEAR = as.integer(substr(qc_lidar_latest_dates(DATES_ACQUISITION), 1, 4))) %>%
+  anti_join(
+    qc_legacy_keys,
+    by = c("NOM_TUILE" = "NOM_DOCU", "PROJET", "YEAR"),
+    na_matches = "never"
+  ) %>%
+  mutate(PPM = readr::parse_double(sub(" impulsions?/m2$", "", DENSITE), na = c("", "Inc")))
+
+ALS_QC <- bind_rows(
+  qc_legacy %>% select(YEAR, PPM) %>% st_transform(crs = the_crs),
+  qc_current %>% select(YEAR, PPM) %>% st_transform(crs = the_crs)
 )
-
-#standardise geometry column (sometimes is called "geom")
 st_geometry(ALS_QC) <- "geometry"
-
-# transform to common CRS
-ALS_QC <- ALS_QC %>% st_transform(crs = the_crs)
-
-# keep relevant columns
-ALS_QC <- ALS_QC %>%
-  select(YEAR = ANNEE_FIN, PPM = DENSITE_POINT_M2)
-
-# Drop empties + fix invalid features
 ALS_QC <- ALS_QC %>%
   filter(!st_is_empty(geometry)) %>%
   st_make_valid()
-
-# drop rows with density of 999
-ALS_QC <- ALS_QC %>% filter(PPM != 999)
 
 # Safe group-wise union
 ALS_QC <- ALS_QC %>%

@@ -18,4 +18,13 @@ This repository accompanies White et al. (2025), *Enhanced forest inventories in
 
 Information about the source data and ALS data availability by jurisdiction is provided on the website.
 
+The pipeline checks the [official Quebec LiDAR tile index](https://www.donneesquebec.ca/recherche/dataset/donnees-lidar-du-quebec) on each run and downloads the ZIP only when its HTTP version metadata changes or the local archive is missing. To check for updates without rebuilding the maps:
+
+```r
+targets::tar_make(names = qc_lidar_acquisition_summary)
+targets::tar_read(qc_lidar_acquisition_summary)
+```
+
+The summary counts tile records by their latest listed acquisition year. Quebec coverage keeps the legacy tiles and their point densities, supplements them with tiles from the current index, and uses the reported pulse density as a proxy for point density on those added tiles.
+
 The multitemporal build uses `layers/source_layers/ON/FMU_RomeoMaletteForest_EPSG3978.zip` as a local source input. The supplied forest management unit boundary is a proxy for the 2007 Hearst ALS footprint, not a flight boundary.
