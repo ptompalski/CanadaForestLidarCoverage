@@ -17,3 +17,5 @@ The most recent maps, tables, update log, and data source notes are available on
 This repository accompanies White et al. (2025), *Enhanced forest inventories in Canada: implementation, status, and research needs*. It is intended to keep the maps and statistics presented in the paper up to date.
 
 Information about the source data and ALS data availability by jurisdiction is provided on the website.
+
+The multitemporal build uses `layers/source_layers/ON/FMU_RomeoMaletteForest_EPSG3978.zip` as a local source input. The supplied forest management unit boundary is a proxy for the 2007 Hearst ALS footprint, not a flight boundary.

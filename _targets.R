@@ -578,7 +578,7 @@ list(
   ),
   tar_target(
     source_processing_with_overlaps_files,
-    c(source_core_files, processing_with_overlaps_scripts),
+    c(source_core_files, processing_with_overlaps_scripts, on_hearst_2007_path),
     format = "file"
   ),
   tar_target(

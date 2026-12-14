@@ -96,6 +96,8 @@ summary_multitemporal_list$summary_multitemporal_byProvince %>%
 
 ## Areas of multiple acquisitions {#maps-overlap}
 
+In northeastern Ontario, the 2007 Hearst ALS survey is mapped using the Romeo Malette Forest management unit boundary as a proxy, not a verified flight footprint. The 2007 survey had a reported average density of 0.82 points/m^2^ and overlaps the existing 2018 Ontario acquisition.
+
 ### National extent
 ![](img/map4_ALS_overlap.png){group="maps"}
 
